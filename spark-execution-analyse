@@ -1,0 +1,971 @@
+#!/usr/bin/env python3
+"""Read-only, evidence-based analysis of one Spark History Server application."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+HISTORY_URL = os.environ.get("SPARK_HISTORY_URL", "http://127.0.0.1:18080").rstrip("/")
+OOM_PATTERN = re.compile(
+    r"OutOfMemoryError|GC overhead limit exceeded|Java heap space|"
+    r"Container killed|unable to create new native thread|ExecutorLostFailure",
+    re.IGNORECASE,
+)
+PLAN_OPERATORS = (
+    "AdaptiveSparkPlan",
+    "WriteFiles",
+    "Coalesce",
+    "Exchange",
+    "AQEShuffleRead",
+    "HashAggregate",
+    "SortMergeJoin",
+    "ShuffledHashJoin",
+    "BroadcastHashJoin",
+    "BroadcastNestedLoopJoin",
+    "CartesianProduct",
+    "BatchEvalPython",
+    "ArrowEvalPython",
+    "PythonUDF",
+    "ScalaUDF",
+    "Sort",
+    "Scan parquet",
+    "FileScan",
+)
+
+
+class AnalysisError(Exception):
+    pass
+
+
+def get_json(path: str, optional: bool = False):
+    request = urllib.request.Request(
+        f"{HISTORY_URL}/api/v1{path}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if optional and exc.code in (404, 405):
+            return None
+        message = exc.read().decode("utf-8", errors="replace")[:400]
+        raise AnalysisError(f"History Server respondeu HTTP {exc.code}: {message}") from exc
+    except urllib.error.URLError as exc:
+        raise AnalysisError(
+            f"nao foi possivel acessar {HISTORY_URL}: {exc.reason}"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise AnalysisError(f"resposta JSON invalida em {path}") from exc
+
+
+def number(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fmt_bytes(value) -> str:
+    amount = number(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(amount) < 1024 or unit == "TiB":
+            return f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} TiB"
+
+
+def fmt_duration(milliseconds) -> str:
+    seconds = number(milliseconds) / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, seconds = divmod(seconds, 60)
+    return f"{int(minutes)}m {seconds:.0f}s"
+
+
+def latest_stages(rows: list[dict]) -> list[dict]:
+    grouped = {}
+    for stage in rows:
+        key = stage.get("stageId")
+        previous = grouped.get(key)
+        if previous is None or number(stage.get("attemptId")) > number(
+            previous.get("attemptId")
+        ):
+            grouped[key] = stage
+    return list(grouped.values())
+
+
+def spark_properties(environment: dict) -> dict[str, str]:
+    return {
+        str(row[0]): str(row[1])
+        for row in environment.get("sparkProperties", [])
+        if isinstance(row, list) and len(row) >= 2
+    }
+
+
+def metric_value(node: dict, metric_name: str) -> str | None:
+    for metric in node.get("metrics", []):
+        if metric.get("name", "").lower() == metric_name.lower():
+            return str(metric.get("value", ""))
+    return None
+
+
+def node_metrics(details: dict, node_name: str) -> list[dict]:
+    return [
+        node
+        for node in details.get("nodes", [])
+        if node.get("nodeName", "").lower() == node_name.lower()
+    ]
+
+
+def plan_operators(plan: str) -> list[str]:
+    found = []
+    for line in plan_outline(plan).splitlines():
+        for operator in PLAN_OPERATORS:
+            if re.search(rf"\b{re.escape(operator)}\b", line) and operator not in found:
+                found.append(operator)
+    return found
+
+
+def plan_outline(plan: str) -> str:
+    final_start = plan.find("== Final Plan ==")
+    initial_start = plan.find("== Initial Plan ==")
+    if final_start >= 0:
+        end = initial_start if initial_start > final_start else len(plan)
+        return plan[final_start:end]
+    physical_start = plan.find("== Physical Plan ==")
+    outline = plan[physical_start:] if physical_start >= 0 else plan
+    details_start = re.search(r"\n\n\(\d+\)\s", outline)
+    return outline[: details_start.start()] if details_start else outline
+
+
+def plan_node_ids(plan: str, operator: str) -> list[str]:
+    return re.findall(
+        rf"\b{re.escape(operator)}\s*\((\d+)\)",
+        plan_outline(plan),
+    )
+
+
+def coalesce_partitions(plan: str) -> list[tuple[str, str]]:
+    found = []
+    active_ids = set(plan_node_ids(plan, "Coalesce"))
+    for match in re.finditer(r"(?m)^\s*\((\d+)\)\s+Coalesce\b", plan):
+        if match.group(1) not in active_ids:
+            continue
+        section = plan[match.start() : plan.find("\n\n", match.start())]
+        arg = re.search(r"(?m)^\s*Arguments:\s*(\d+)\s*$", section)
+        if arg:
+            found.append((match.group(1), arg.group(1)))
+    return found
+
+
+def physical_exchange_partitions(details: dict) -> list[tuple[str, str]]:
+    result = []
+    for node in node_metrics(details, "Exchange"):
+        value = metric_value(node, "number of partitions")
+        if value is not None:
+            result.append((str(node.get("nodeId", "?")), value))
+    return result
+
+
+def metric_from_summary(summary: dict, metric: str, index: int):
+    values = summary.get(metric)
+    if not isinstance(values, list) or index >= len(values):
+        return None
+    return number(values[index])
+
+
+def nested_metric(summary: dict, parent: str, metric: str, index: int):
+    group = summary.get(parent, {})
+    return metric_from_summary(group, metric, index) if isinstance(group, dict) else None
+
+
+def docker_spark_limits(hostname: str | None) -> dict | None:
+    docker = shutil.which("docker")
+    if not docker:
+        return None
+    try:
+        ids = subprocess.run(
+            [
+                docker,
+                "ps",
+                "-q",
+                "--filter",
+                "label=com.docker.compose.service=spark",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.split()
+        candidates = []
+        for container_id in ids:
+            raw = subprocess.run(
+                [docker, "inspect", container_id],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=True,
+            ).stdout
+            item = json.loads(raw)[0]
+            config = item.get("Config", {})
+            if hostname and config.get("Hostname") == hostname:
+                return item.get("HostConfig", {})
+            candidates.append(item)
+        if len(candidates) == 1:
+            return candidates[0].get("HostConfig", {})
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def summarize(app_id: str) -> None:
+    encoded_id = urllib.parse.quote(app_id, safe="-_.")
+    app = get_json(f"/applications/{encoded_id}")
+    attempts = app.get("attempts", [])
+    if not attempts:
+        raise AnalysisError(f"AppID {app_id} nao possui tentativas registradas.")
+    attempt = max(attempts, key=lambda row: number(row.get("startTimeEpoch")))
+
+    environment = get_json(f"/applications/{encoded_id}/environment", optional=True) or {}
+    props = spark_properties(environment)
+    jobs = get_json(f"/applications/{encoded_id}/jobs", optional=True) or []
+    stage_attempts = get_json(f"/applications/{encoded_id}/stages", optional=True) or []
+    stages = latest_stages(stage_attempts)
+    executors = get_json(f"/applications/{encoded_id}/allexecutors", optional=True)
+    if executors is None:
+        executors = get_json(f"/applications/{encoded_id}/executors", optional=True) or []
+    storage = get_json(f"/applications/{encoded_id}/storage/rdd", optional=True) or []
+    sql_rows = get_json(f"/applications/{encoded_id}/sql", optional=True) or []
+
+    task_summaries = {}
+    failed_task_messages = []
+    for stage in stages:
+        stage_id = stage.get("stageId")
+        attempt_id = stage.get("attemptId", 0)
+        prefix = f"/applications/{encoded_id}/stages/{stage_id}/{attempt_id}"
+        task_count = int(number(stage.get("numTasks")))
+        if task_count >= 1:
+            summary = get_json(
+                prefix + "/taskSummary?quantiles=0.5,0.9,0.99",
+                optional=True,
+            )
+            if summary:
+                task_summaries[stage_id] = summary
+    failed_task_attempts = sum(
+        number(stage.get("numFailedTasks")) for stage in stage_attempts
+    )
+    for stage in stage_attempts:
+        if number(stage.get("numFailedTasks")) > 0:
+            prefix = (
+                f"/applications/{encoded_id}/stages/"
+                f"{stage.get('stageId')}/{stage.get('attemptId', 0)}"
+            )
+            tasks = get_json(
+                prefix + "/taskList?offset=0&length=1000",
+                optional=True,
+            ) or []
+            if isinstance(tasks, list):
+                for task in tasks:
+                    message = str(task.get("errorMessage", ""))
+                    if message:
+                        failed_task_messages.append((stage_id, message))
+
+    sql_details = []
+    for row in sql_rows:
+        detail = get_json(
+            f"/applications/{encoded_id}/sql/{row.get('id')}",
+            optional=True,
+        ) or row
+        sql_details.append(detail)
+
+    total_tasks = sum(number(stage.get("numTasks")) for stage in stages)
+    failed_tasks = max(
+        failed_task_attempts,
+        sum(number(job.get("numFailedTasks")) for job in jobs),
+    )
+    shuffle_read = sum(number(stage.get("shuffleReadBytes")) for stage in stages)
+    shuffle_write = sum(number(stage.get("shuffleWriteBytes")) for stage in stages)
+    spill_memory = sum(number(stage.get("memoryBytesSpilled")) for stage in stages)
+    spill_disk = sum(number(stage.get("diskBytesSpilled")) for stage in stages)
+    gc_ms = sum(number(stage.get("jvmGcTime")) for stage in stages)
+    run_ms = sum(number(stage.get("executorRunTime")) for stage in stages)
+    deserialize_ms = sum(number(stage.get("executorDeserializeTime")) for stage in stages)
+    serialize_ms = sum(number(stage.get("resultSerializationTime")) for stage in stages)
+    input_bytes = sum(number(executor.get("totalInputBytes")) for executor in executors)
+    if input_bytes == 0:
+        input_bytes = sum(number(stage.get("inputBytes")) for stage in stages)
+    max_tasks = max((number(executor.get("maxTasks")) for executor in executors), default=0)
+    executor_memory = max((number(executor.get("maxMemory")) for executor in executors), default=0)
+    master = props.get("spark.master", "nao registrado")
+    driver_memory = props.get("spark.driver.memory", "nao registrado")
+    driver_host = props.get("spark.driver.host")
+    host_from_executor = next(
+        (
+            str(executor.get("hostPort", "")).rsplit(":", 1)[0]
+            for executor in executors
+            if executor.get("hostPort")
+        ),
+        None,
+    )
+    docker_limits = docker_spark_limits(driver_host or host_from_executor)
+
+    status = "COMPLETED" if attempt.get("completed") else "RUNNING"
+    duration = attempt.get("duration", 0)
+    version = attempt.get("appSparkVersion", "desconhecida")
+    print(f"Spark execution analysis | {app_id}")
+    print(
+        f"App: {app.get('name', 'sem nome')} | {status} | "
+        f"Spark {version} | duracao {fmt_duration(duration)}"
+    )
+    print(f"UI: {HISTORY_URL}/history/{encoded_id}")
+    print(
+        f"Escala observada: entrada {fmt_bytes(input_bytes)} | "
+        f"{len(stages)} stages | {int(total_tasks)} tasks | "
+        f"{len(sql_details)} execucoes SQL"
+    )
+
+    print("\nACHADOS")
+    if shuffle_read + shuffle_write:
+        if shuffle_read + shuffle_write >= 100 * 1024 * 1024:
+            level = "ALTO"
+        elif shuffle_read + shuffle_write >= 10 * 1024 * 1024:
+            level = "ATENCAO"
+        else:
+            level = "BAIXO"
+        print(
+            f"- Shuffle [{level}]: {fmt_bytes(shuffle_write)} escritos / "
+            f"{fmt_bytes(shuffle_read)} lidos no total da execucao."
+        )
+    else:
+        print("- Shuffle: nenhum volume registrado.")
+
+    write_plans = []
+    exchange_info = []
+    udf_locations = []
+    join_locations = []
+    source_scans = {}
+    for detail in sql_details:
+        plan = str(detail.get("planDescription", ""))
+        outline = plan_outline(plan)
+        operators = plan_operators(plan)
+        sql_id = detail.get("id", "?")
+        label = detail.get("description", "SQL")
+        if "WriteFiles" in plan or "InsertIntoHadoopFsRelationCommand" in plan:
+            write_plans.append((detail, plan, operators))
+        for match in re.finditer(
+            r"\b(BroadcastHashJoin|SortMergeJoin|ShuffledHashJoin|"
+            r"BroadcastNestedLoopJoin|CartesianProduct)\b",
+            outline,
+        ):
+            join_locations.append((sql_id, match.group(1)))
+        for match in re.finditer(
+            r"\b(BatchEvalPython|ArrowEvalPython|PythonUDF|ScalaUDF|PythonRDD)\b",
+            outline,
+        ):
+            udf_locations.append((sql_id, match.group(1)))
+        sources = list(dict.fromkeys(re.findall(r"s3a?://[^\]\s,]+", plan)))
+        scan_nodes = [
+            node
+            for node in detail.get("nodes", [])
+            if "scan parquet" in node.get("nodeName", "").lower()
+            or "filescan" in node.get("nodeName", "").lower()
+        ]
+        for source in sources:
+            for node in scan_nodes:
+                source_scans.setdefault(source, []).append(
+                    (
+                        sql_id,
+                        metric_value(node, "number of files read"),
+                        metric_value(node, "size of files read"),
+                        metric_value(node, "scan time"),
+                    )
+                )
+        exchange_count = len(re.findall(r"\bExchange\s*\(\d+\)", outline))
+        partitions = physical_exchange_partitions(detail)
+        aqe_nodes = node_metrics(detail, "AQEShuffleRead")
+        coalesced = [
+            metric_value(node, "number of coalesced partitions")
+            for node in aqe_nodes
+        ]
+        if exchange_count:
+            exchange_info.append(
+                (
+                    sql_id,
+                    label,
+                    exchange_count,
+                    partitions,
+                    [value for value in coalesced if value],
+                )
+            )
+
+    total_failed_jobs = sum(
+        1 for job in jobs if str(job.get("status", "")).upper() == "FAILED"
+    )
+    oom_messages = [
+        (stage_id, message)
+        for stage_id, message in failed_task_messages
+        if OOM_PATTERN.search(message)
+    ]
+    if oom_messages:
+        stage_id, message = oom_messages[0]
+        excerpt = re.sub(r"\s+", " ", message)[:180]
+        print(f"- OOM [ALTO]: stage {stage_id}: {excerpt}")
+    elif failed_tasks or total_failed_jobs:
+        print(
+            f"- Falhas [ATENCAO]: {int(failed_tasks)} tasks falharam; "
+            f"{total_failed_jobs} jobs FAILED. Verifique stages com retry."
+        )
+    else:
+        print("- OOM/falhas: nenhum indicador; jobs concluidos sem tasks falhas.")
+
+    if spill_memory or spill_disk:
+        print(
+            f"- Spill [ATENCAO]: memoria {fmt_bytes(spill_memory)}, "
+            f"disco {fmt_bytes(spill_disk)}."
+        )
+    else:
+        print("- Spill: zero bytes em memoria e disco.")
+
+    if run_ms and gc_ms / run_ms >= 0.15 and gc_ms >= 1000:
+        print(
+            f"- GC [ATENCAO]: {gc_ms:.0f}ms, {gc_ms / run_ms:.0%} do runtime "
+            "agregado das tasks."
+        )
+    else:
+        gc_ratio = f"{gc_ms / run_ms:.1%}" if run_ms else "n/d"
+        print(f"- GC: {gc_ms:.0f}ms agregado ({gc_ratio} do runtime das tasks); sem pressao alta.")
+
+    for sql_id, label, count, partitions, coalesced in exchange_info:
+        part_text = ", ".join(
+            f"Exchange node {node_id}: {value} partitions"
+            for node_id, value in partitions
+        )
+        aqe_text = (
+            f"; AQE coalesceu para {', '.join(coalesced)}"
+            if coalesced
+            else ""
+        )
+        print(
+            f"- Shuffle no plano SQL {sql_id} ({label}): {count} Exchange"
+            f"{'s' if count != 1 else ''}"
+            f"{'; ' + part_text if part_text else ''}{aqe_text}."
+        )
+
+    if write_plans:
+        for detail, plan, _ in write_plans:
+            sql_id = detail.get("id", "?")
+            coalesces = coalesce_partitions(plan)
+            single_writer = any(value == "1" for _, value in coalesces)
+            if single_writer:
+                coalesce_ids = [
+                    node_id for node_id, partitions in coalesces if partitions == "1"
+                ]
+                writer_ids = plan_node_ids(plan, "WriteFiles")
+                print(
+                    f"- Arquivos/particionamento: SQL {sql_id}, "
+                    f"Coalesce node {','.join(coalesce_ids)}(1) -> "
+                    f"WriteFiles node {','.join(writer_ids) or '?'}; "
+                    "um writer por destino. Evita muitos arquivos nesta amostra, "
+                    "mas limita paralelismo e pode gerar arquivo grande ao crescer."
+                )
+            elif "WriteFiles" in plan:
+                print(
+                    f"- Escrita SQL {sql_id}: WriteFiles sem Coalesce(1) explicito; "
+                    "contagem de arquivos nao exposta pela API."
+                )
+    else:
+        print("- Escrita/arquivos: nenhum WriteFiles encontrado nos planos capturados.")
+
+    if not join_locations:
+        print("- Joins: nenhum operador de join nos planos SQL capturados.")
+    else:
+        locations = ", ".join(
+            f"SQL {sql_id} {operator}" for sql_id, operator in join_locations
+        )
+        print(f"- Joins: {locations}; confira volume/shuffle nos stages associados.")
+
+    if not udf_locations:
+        print("- UDFs: nenhum operador Python/Scala UDF nos planos capturados.")
+    else:
+        print(
+            "- UDFs: "
+            + ", ".join(
+                f"SQL {sql_id} {operator}" for sql_id, operator in udf_locations
+            )
+            + "."
+        )
+
+    if storage:
+        print(
+            f"- Storage/cache: {len(storage)} RDDs persistidos; revisar "
+            "storage/rdd no History UI para ocupacao e fracao disco/memoria."
+        )
+    else:
+        print("- Storage/cache: nenhum RDD persistido registrado.")
+    if source_scans:
+        repeated_sources = [
+            (source, scans) for source, scans in source_scans.items() if len(scans) > 1
+        ]
+        for source, scans in repeated_sources[:3]:
+            sql_ids = ", ".join(str(scan[0]) for scan in scans)
+            print(
+                f"- Storage/I-O: {source} foi lido em SQL {sql_ids}; "
+                f"metricas por leitura: "
+                + "; ".join(
+                    f"SQL {sql_id}: {files or '?'} arquivo(s), "
+                    f"{size or 'tamanho n/d'}, scan {scan_time or 'tempo n/d'}"
+                    for sql_id, files, size, scan_time in scans
+                )
+                + ". Releituras podem indicar recomputacao; confirme no codigo/plano."
+            )
+
+    skew_stages = []
+    checked_skew = 0
+    for stage in stages:
+        stage_id = stage.get("stageId")
+        task_count = int(number(stage.get("numTasks")))
+        summary = task_summaries.get(stage_id)
+        if task_count < 4 or not summary:
+            continue
+        quantiles = summary.get("quantiles", [])
+        if len(quantiles) < 3:
+            continue
+        checked_skew += 1
+        p50 = metric_from_summary(summary, "duration", 0) or 0
+        p99 = metric_from_summary(summary, "duration", len(quantiles) - 1) or 0
+        p99_bytes = max(
+            nested_metric(summary, "inputMetrics", "bytesRead", len(quantiles) - 1) or 0,
+            nested_metric(
+                summary, "shuffleReadMetrics", "readBytes", len(quantiles) - 1
+            )
+            or 0,
+        )
+        if p50 > 0 and p99 >= p50 * 3 and (p99 >= 5000 or p99_bytes >= 32 * 1024 * 1024):
+            skew_stages.append((stage_id, p50, p99, p99_bytes))
+    if skew_stages:
+        stage_id, p50, p99, p99_bytes = max(skew_stages, key=lambda row: row[2])
+        print(
+            f"- Skew [ATENCAO]: stage {stage_id}, p50 {p50:.0f}ms vs "
+            f"p99 {p99:.0f}ms; cauda p99 {fmt_bytes(p99_bytes)}."
+        )
+    elif checked_skew:
+        print(f"- Skew: sem assimetria relevante nos {checked_skew} stages paralelos avaliados.")
+    else:
+        print(
+            f"- Skew/contencao: inconclusivo; nenhum stage teve 4+ tasks "
+            f"(master {master}, maxTasks/executor {int(max_tasks)})."
+        )
+
+    contention = []
+    for stage in stages:
+        summary = task_summaries.get(stage.get("stageId"))
+        if not summary or not summary.get("quantiles"):
+            continue
+        p50_duration = metric_from_summary(summary, "duration", 0) or 0
+        p50_scheduler = metric_from_summary(summary, "schedulerDelay", 0) or 0
+        if p50_scheduler >= 1000 and p50_duration and p50_scheduler / p50_duration >= 0.3:
+            contention.append((stage.get("stageId"), p50_scheduler, p50_duration))
+    if contention:
+        stage_id, scheduler_ms, duration_ms = max(
+            contention, key=lambda row: row[1] / row[2]
+        )
+        print(
+            f"- Contencao [ATENCAO]: stage {stage_id}, scheduler delay p50 "
+            f"{scheduler_ms:.0f}ms ({scheduler_ms / duration_ms:.0%} da duracao)."
+        )
+    elif number(max_tasks) <= 1:
+        print(
+            f"- Contencao: nao mensuravel em paralelo; {master} executa no "
+            "maximo uma task por vez."
+        )
+    else:
+        print("- Contencao: sem scheduler delay alto nos quantis p50.")
+
+    deserialize_share = deserialize_ms / run_ms if run_ms else 0
+    serialize_share = serialize_ms / run_ms if run_ms else 0
+    if (deserialize_ms >= 2000 and deserialize_share >= 0.2) or (
+        serialize_ms >= 2000 and serialize_share >= 0.2
+    ):
+        print(
+            f"- Serializacao [ATENCAO]: deserialize {deserialize_ms:.0f}ms "
+            f"({deserialize_share:.0%}); result serialization {serialize_ms:.0f}ms "
+            f"({serialize_share:.0%})."
+        )
+    else:
+        print(
+            f"- Serializacao: deserialize {deserialize_ms:.0f}ms; "
+            f"result serialization {serialize_ms:.0f}ms; sem custo dominante."
+        )
+
+    print("\nPLANOS")
+    logical_seen = any(
+        "== Logical Plan ==" in str(detail.get("planDescription", ""))
+        for detail in sql_details
+    )
+    if logical_seen:
+        print("- Plano logico disponivel nas descricoes SQL.")
+    elif sql_details:
+        print(
+            "- Plano logico: nao registrado pelo Spark History; nao e inferido. "
+            "O event log/API fornece plano fisico/adaptativo."
+        )
+    else:
+        print("- Sem SQL plans no event log.")
+    write_ids = {item[0].get("id") for item in write_plans}
+    for detail in sql_details[:8]:
+        sql_id = detail.get("id", "?")
+        label = detail.get("description", "write")
+        plan = str(detail.get("planDescription", ""))
+        operators = plan_operators(plan)
+        inputs = list(dict.fromkeys(re.findall(r"s3a?://[^\]\s,]+", plan)))
+        operator_text = " -> ".join(operators[:10]) or "operadores nao identificados"
+        input_text = f"; origem {', '.join(inputs[:2])}" if inputs else ""
+        print(
+            f"- SQL {sql_id} {label}: {operator_text}{input_text}"
+            f"{'; escrita' if sql_id in write_ids else ''}."
+        )
+    if len(sql_details) > 8:
+        print(f"- Mais {len(sql_details) - 8} planos SQL omitidos.")
+
+    print("\nDIMENSIONAMENTO")
+    memory_cap = number(docker_limits.get("Memory")) if docker_limits else 0
+    cpu_quota = number(docker_limits.get("NanoCpus")) if docker_limits else 0
+    if memory_cap:
+        print(
+            f"- Container Spark: limite {fmt_bytes(memory_cap)}; "
+            f"driver.memory={driver_memory}; master={master}; "
+            f"maxTasks/executor={int(max_tasks)}."
+        )
+    else:
+        print(
+            f"- Limite do container nao legivel via Docker; driver.memory="
+            f"{driver_memory}; master={master}; maxTasks/executor={int(max_tasks)}."
+        )
+    if executor_memory:
+        print(
+            f"- Spark maxMemory/executor {fmt_bytes(executor_memory)} "
+            "(pool Spark, nao equivale ao RSS/heap efetivamente usado)."
+        )
+    if memory_cap and input_bytes <= 10 * 1024 * 1024 and number(duration) < 120_000:
+        print(
+            "- Parecer: memoria generosa/superdimensionada para esta execucao "
+            f"({fmt_bytes(input_bytes)} de entrada); nao extrapolar para producao. "
+            "History nao registra pico RSS do container."
+        )
+    elif failed_tasks or spill_disk or spill_memory or (run_ms and gc_ms / run_ms > 0.2):
+        print(
+            "- Parecer: sinais de pressao; dimensionamento deve ser revisto "
+            "junto com os stages/GC/spill acima."
+        )
+    else:
+        print("- Parecer: sem evidencia de subdimensionamento nesta execucao.")
+    if cpu_quota == 0 and docker_limits:
+        print("- Docker nao limita CPUs; master local limita o Spark ao paralelismo indicado.")
+    print(
+        "\nLimites da analise: metricas descrevem apenas este AppID; "
+        "eventos ausentes nao provam que o problema nunca ocorra."
+    )
+
+
+def section_items(lines: list[str], title: str) -> list[str]:
+    try:
+        start = lines.index(title) + 1
+    except ValueError:
+        return []
+    result = []
+    for line in lines[start:]:
+        if line in {"ACHADOS", "PLANOS", "DIMENSIONAMENTO"}:
+            break
+        if line.startswith("Limites da analise:"):
+            break
+        if line.startswith("- "):
+            result.append(line[2:])
+    return result
+
+
+def md_cell(value: str) -> str:
+    return value.replace("|", r"\|").replace("\n", "<br>")
+
+
+def md_table(headers: list[str], rows: list[list[str]]) -> str:
+    output = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    output.extend(
+        "| " + " | ".join(md_cell(value) for value in row) + " |"
+        for row in rows
+    )
+    return "\n".join(output)
+
+
+def parse_byte_count(text: str) -> float | None:
+    match = re.search(r"([\d.]+)\s*(B|KiB|MiB|GiB|TiB)\b", text)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    exponent = ("B", "KiB", "MiB", "GiB", "TiB").index(match.group(2))
+    return amount * (1024**exponent)
+
+
+def ascii_chart(rows: list[tuple[str, float, str]], width: int = 28) -> str:
+    maximum = max((value for _, value, _ in rows), default=0)
+    output = []
+    for label, value, display in rows:
+        bar_length = max(1, round(width * value / maximum)) if value and maximum else 0
+        bar = "#" * bar_length if value else "-"
+        output.append(f"{label:<19} |{bar:<{width}}| {display}")
+    return "\n".join(output)
+
+
+def markdown_report(app_id: str, report: str) -> str:
+    lines = report.splitlines()
+    app_line = next((line for line in lines if line.startswith("App: ")), "App: n/d")
+    scale_line = next(
+        (line for line in lines if line.startswith("Escala observada: ")),
+        "Escala observada: n/d",
+    )
+    app_fields = [part.strip() for part in app_line.removeprefix("App: ").split("|")]
+    scale_match = re.search(
+        r"entrada ([^|]+)\|\s*(\d+) stages \|\s*(\d+) tasks \|\s*(\d+) execucoes SQL",
+        scale_line,
+    )
+    findings = section_items(lines, "ACHADOS")
+    plans = section_items(lines, "PLANOS")
+    dimensions = section_items(lines, "DIMENSIONAMENTO")
+    limit = next(
+        (line for line in lines if line.startswith("Limites da analise:")),
+        "Limites: metricas limitadas ao event log desta aplicacao.",
+    )
+    app_duration = re.search(r"duracao ([\d.]+)s", app_line)
+    input_size = parse_byte_count(scale_line)
+
+    io_rows = []
+    if input_size is not None:
+        io_rows.append(("Entrada Spark", input_size, fmt_bytes(input_size)))
+    shuffle_line = next((line for line in findings if line.startswith("Shuffle [")), "")
+    shuffle_match = re.search(
+        r"\]: ([\d.]+\s*(?:B|KiB|MiB|GiB|TiB)) escritos / "
+        r"([\d.]+\s*(?:B|KiB|MiB|GiB|TiB)) lidos",
+        shuffle_line,
+    )
+    if shuffle_match:
+        written = parse_byte_count(shuffle_match.group(1))
+        read = parse_byte_count(shuffle_match.group(2))
+        if written is not None:
+            io_rows.append(("Shuffle escrito", written, fmt_bytes(written)))
+        if read is not None:
+            io_rows.append(("Shuffle lido", read, fmt_bytes(read)))
+    spill_line = next((line for line in findings if line.startswith("Spill")), "")
+    spill_match = re.search(
+        r"memoria ([\d.]+\s*(?:B|KiB|MiB|GiB|TiB)),\s*disco "
+        r"([\d.]+\s*(?:B|KiB|MiB|GiB|TiB))",
+        spill_line,
+    )
+    if spill_match:
+        for label, value in (("Spill memoria", spill_match.group(1)), ("Spill disco", spill_match.group(2))):
+            parsed = parse_byte_count(value)
+            if parsed is not None:
+                io_rows.append((label, parsed, value))
+    elif "zero bytes" in spill_line:
+        io_rows.extend((("Spill memoria", 0, "0 B"), ("Spill disco", 0, "0 B")))
+
+    runtime_rows = []
+    if app_duration:
+        seconds = float(app_duration.group(1))
+        runtime_rows.append(("Duracao da app", seconds, f"{seconds:.1f}s"))
+    gc_line = next((line for line in findings if line.startswith("GC:")), "")
+    gc_match = re.search(r"GC: ([\d.]+)ms agregado", gc_line)
+    if gc_match:
+        gc_seconds = float(gc_match.group(1)) / 1000
+        runtime_rows.append(("GC acumulado", gc_seconds, f"{gc_seconds * 1000:.0f}ms"))
+
+    sql_plan_lines = [line for line in plans if line.startswith("SQL ")]
+    write_line = next(
+        (line for line in sql_plan_lines if line.endswith("; escrita.")),
+        sql_plan_lines[0] if sql_plan_lines else "",
+    )
+    graph = ["flowchart LR"]
+    if write_line:
+        plan_body = write_line.split(": ", 1)[-1]
+        operator_text = plan_body.split("; origem", 1)[0].replace("; escrita", "")
+        operators = [part.strip() for part in operator_text.split(" -> ") if part.strip()]
+        paths = re.findall(r"s3a?://[^\s,;]+", write_line)
+        input_path = paths[0] if paths else "Parquet de origem (S3A)"
+        output_path = paths[-1] if len(paths) > 1 else "Parquet de saida (S3A)"
+        graph.append(f'  source["{input_path}"]')
+        previous = "source"
+        exchange_match = re.search(
+            r"Shuffle no plano SQL (\d+).*?: (\d+) Exchanges?",
+            "\n".join(findings),
+        )
+        coalesce_match = re.search(r"Coalesce node \d+\(1\)", "\n".join(findings))
+        for index, operator in enumerate(reversed(operators)):
+            node_id = f"op{index}"
+            label = operator
+            if operator == "Exchange" and exchange_match:
+                label += f" x{exchange_match.group(2)}"
+            if operator == "Coalesce" and coalesce_match:
+                label += "(1)"
+            graph.append(f'  {node_id}["{label}"]')
+            graph.append(f"  {previous} --> {node_id}")
+            previous = node_id
+        graph.append(f'  sink["{output_path}"]')
+        graph.append(f"  {previous} --> sink")
+        repeated = next(
+            (line for line in findings if line.startswith("Storage/I-O:")),
+            "",
+        )
+        if repeated:
+            reread = re.search(r"lido em SQL ([^;]+);", repeated)
+            if reread:
+                graph.append(f'  rerun["Releituras SQL {reread.group(1)}"]')
+                graph.append("  source -.-> rerun")
+    else:
+        graph.append('  input["S3 / Parquet"] --> analysis["Planos SQL indisponiveis"]')
+
+    rows = []
+    for finding in findings:
+        label, separator, evidence = finding.partition(": ")
+        rows.append([label, evidence if separator else ""])
+    sql_rows = []
+    for item in sql_plan_lines:
+        label, separator, operators = item.partition(": ")
+        sql_rows.append([label, operators if separator else ""])
+    dimension_rows = []
+    for item in dimensions:
+        label, separator, evidence = item.partition(": ")
+        dimension_rows.append(
+            [label, evidence] if separator else ["Observacao", item]
+        )
+
+    summary_rows = [
+        ["AppID", app_id],
+        ["Aplicacao", app_fields[0].removeprefix("App: ") if app_fields else "n/d"],
+        ["Estado", app_fields[1] if len(app_fields) > 1 else "n/d"],
+        ["Spark / duracao", " | ".join(app_fields[2:]) if len(app_fields) > 2 else "n/d"],
+        ["Escala observada", scale_match.group(0) if scale_match else scale_line],
+        ["History UI", f"{HISTORY_URL}/history/{app_id}"],
+    ]
+    logical_note = next(
+        (item for item in plans if item.startswith("Plano logico:")),
+        "Plano logico nao encontrado no event log.",
+    )
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    sections = [
+        f"# Analise da execucao Spark `{app_id}`",
+        f"> Gerado em {generated}. Analise somente leitura baseada no Spark History REST API.",
+        "",
+        "## Resumo",
+        md_table(["Campo", "Valor"], summary_rows),
+        "",
+        "## Graficos",
+        "### Volume de dados e shuffle",
+        "```text",
+        ascii_chart(io_rows) if io_rows else "Metricas de volume indisponiveis.",
+        "```",
+        "",
+        "### Tempo",
+        "```text",
+        ascii_chart(runtime_rows) if runtime_rows else "Metricas de tempo indisponiveis.",
+        "```",
+        "",
+        "## Fluxo fisico observado",
+        "```mermaid",
+        *graph,
+        "```",
+        "_Diagrama resumido; o plano SQL detalhado abaixo e a referencia para o DAG real._",
+        "",
+        "## Achados e evidencias",
+        md_table(["Ponto", "Evidencia / conclusao"], rows),
+        "",
+        "## Planos SQL",
+        md_table(["Execucao", "Plano fisico/adaptativo e origem"], sql_rows)
+        if sql_rows
+        else "Nenhum plano SQL disponivel no event log.",
+        "",
+        f"**Plano logico:** {md_cell(logical_note)}",
+        "",
+        "## Dimensionamento",
+        md_table(["Recurso", "Configuracao e avaliacao"], dimension_rows),
+        "",
+        "## Limites da analise",
+        limit,
+        "",
+    ]
+    return "\n".join(sections)
+
+
+def write_markdown_report(app_id: str, content: str) -> Path:
+    root = Path(__file__).resolve().parent
+    output_dir = root / "output-analyse" / app_id
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    legacy_report = root / f"spark-analysis-{app_id}.md"
+    base_report = output_dir / f"{app_id}.md"
+    numbered_reports = list(output_dir.glob(f"{app_id}_*.md"))
+    if not base_report.exists() and not numbered_reports and legacy_report.is_file():
+        shutil.copy2(legacy_report, base_report)
+
+    numbered = [
+        int(match.group(1))
+        for path in numbered_reports
+        if (match := re.fullmatch(rf"{re.escape(app_id)}_(\d+)\.md", path.name))
+    ]
+    next_number = max(numbered, default=0) + 1
+    candidate = base_report if not base_report.exists() and not numbered else None
+    while True:
+        if candidate is None:
+            candidate = output_dir / f"{app_id}_{next_number}.md"
+            next_number += 1
+        try:
+            with candidate.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+            return candidate
+        except FileExistsError:
+            candidate = None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Analisa planos e metricas de uma execucao no Spark History Server."
+    )
+    parser.add_argument("app_id", help="AppID, por exemplo local-1795702888398")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.app_id) or args.app_id in {".", ".."}:
+        parser.error("AppID contem caracteres invalidos.")
+    try:
+        output = StringIO()
+        with redirect_stdout(output):
+            summarize(args.app_id)
+    except AnalysisError as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+    report = output.getvalue()
+    print(report, end="")
+    try:
+        report_path = write_markdown_report(args.app_id, markdown_report(args.app_id, report))
+    except OSError as exc:
+        print(f"Erro ao gravar relatorio Markdown: {exc}", file=sys.stderr)
+        return 1
+    print(f"\nRelatorio Markdown: {report_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
